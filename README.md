@@ -18,6 +18,33 @@ configuration. Treat it as a research artifact, not a finished product.
   required (see "Required config changes" below) or the patch has no
   observable effect at runtime.
 
+## DLL Hook Version (runtime alternative — file stays pristine)
+
+A companion implementation ships as a shadow `dwmapi.dll` that the game
+loads by itself (it imports `dwmapi.dll` directly), and applies **the
+same six changes at runtime in process memory** — `Kamiwaza.exe` on disk
+is never modified (Steam "Verify integrity" stays safe, rollback =
+remove the DLL).
+
+- `dll/` — the DLL project (source, `Makefile`, build & install steps)
+- `docs/` — planning, reverse-engineering notes, and the Phase 3
+  item-double-use diagnostic runbook
+- `tools/` — xref/pointer analysis scripts used in the investigation
+
+Key findings from the DLL work (full details in `docs/RE_NOTES.md`):
+
+1. The `Kamiwaza.exe` build that motivated this project **already writes
+   the 60 FPS values into those addresses at startup** (30 FPS on disk,
+   60 FPS in memory) — for that specific file the on-disk patch is
+   redundant, and the DLL is the mechanism for the *original* 30 FPS
+   binary plus a self-healing guarantee.
+2. The item double-use ("one button press consumes two items") lives in
+   `FUN_140e099e0` (RVA `0xE099E0`) = **RemoveAtIndex(container, index)**
+   on the inventory's doubly-linked item list. It is dispatched
+   **indirectly** (function pointer; zero direct `call` sites), so the
+   instrumented build logs each call's `(container, index, callerRVA)`
+   + return value to identify the caller.
+
 ---
 
 ## What the patch does
