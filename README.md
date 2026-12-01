@@ -18,6 +18,40 @@ configuration. Treat it as a research artifact, not a finished product.
   required (see "Required config changes" below) or the patch has no
   observable effect at runtime.
 
+## DLL Hook Version (runtime alternative — file stays pristine)
+
+A companion implementation ships as a shadow `dwmapi.dll` that the game
+loads by itself (it imports `dwmapi.dll` directly) and switches the game
+to 60 FPS in process memory — `Kamiwaza.exe` on disk is never modified
+(Steam "Verify integrity" stays safe, rollback = remove the DLL).
+
+- `dll/` — the DLL project (source, `Makefile`, build & install steps)
+- `docs/` — planning and reverse-engineering notes
+- `tools/` — xref/pointer analysis scripts used in the investigation
+
+Key findings from the DLL work (details in `dll/README.md`):
+
+1. Patches 1–3 are the game's **own** frame-rate globals (FPS, FPS/2,
+   per-tick delta) in `.data`; the port's fixed-step logic is built
+   around them (~140 uses), and nothing in the game writes them.
+2. Ten **CRT static initializers** derive frame-count tables from the FPS
+   global at process start (`FPS*1.5`, `FPS*3`, `FPS*10`, `FPS*12`, …).
+   Writing 60 after startup leaves those at 30 FPS values while the game
+   ticks at 60, so everything timed by them runs at 2× (fast cutscenes,
+   double item use). The DLL therefore writes the globals in `DllMain`,
+   which runs before the exe's CRT init because `dwmapi.dll` is a static
+   import.
+3. Patches 4–5 are UE4 engine data unrelated to the game's timing, and
+   patch 6 (`je→jmp`) does not touch a fixed/variable-delta switch: bit
+   `0x40` of `game+0x2410C` is an *equipped item* flag, so the patch
+   disabled that item's effect. The DLL applies none of these.
+4. The earlier "item double-use" workaround (a 1.5 s gate on
+   `RVA 0xE099E0`) hooked a generic list `RemoveAtIndex` shared by many
+   containers; it is no longer needed and was removed.
+
+Verified at runtime (Wine): 60 FPS, cutscenes at normal speed. Item use
+has not been re-tested yet.
+
 ---
 
 ## What the patch does
