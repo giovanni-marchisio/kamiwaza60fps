@@ -8,37 +8,25 @@ else
 	RM		:= rm -f
 endif
 
-CXXFLAGS	:= -shared -O2 -Wall -I./src/
+CXXFLAGS	:= -shared -O2 -Wall -Wextra -I./src/
 LDFLAGS		:= -static
-LDLIBS		:= ./src/minhook/minhook.a -ld3d11 -ldxgi
+LDLIBS		:= -lshell32
 
 SRC			:= ./src/dllmain.cpp \
-				  ./src/dummy/*.cpp \
-				  ./src/memory/*.cpp \
-				  ./src/hook/*.cpp \
-				  ./src/fps/*.cpp \
-				  ./src/log/*.cpp
+			   ./src/memory/memory.cpp \
+			   ./src/fps/fps.cpp \
+			   ./src/log/log.cpp
 DEF			:= ./dwmapi.def
 BUILD		:= ./build/
 TARGET		:= ./build/dwmapi.dll
-DIAG_TARGET	:= ./build/dwmapi.diag.dll
 
-.PHONY: all diag clean
+.PHONY: all clean
 
 all: $(TARGET)
 
-$(TARGET):	$(SRC) $(DEF)
+$(TARGET):	$(SRC) $(DEF) $(wildcard ./src/*/*.h)
 	$(MKDIR) $(BUILD)
 	$(CXX) $(CXXFLAGS) $(SRC) $(DEF) -o $(TARGET) $(LDFLAGS) $(LDLIBS)
 
-# Phase 3 diagnostic build: identical code, distinct output name so it can
-# be dropped into the game folder (renamed dwmapi.dll) without clobbering
-# the tested build/dwmapi.dll.
-diag: $(DIAG_TARGET)
-
-$(DIAG_TARGET):	$(SRC) $(DEF)
-	$(MKDIR) $(BUILD)
-	$(CXX) $(CXXFLAGS) $(SRC) $(DEF) -o $(DIAG_TARGET) $(LDFLAGS) $(LDLIBS)
-
 clean:
-	$(RM) $(TARGET) $(DIAG_TARGET)
+	$(RM) $(TARGET)

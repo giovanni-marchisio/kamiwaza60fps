@@ -1,57 +1,55 @@
 #include <windows.h>
-#include <shlobj.h>
 
-#include "memory/memory.h"
-#include "log/log.h"
 #include "fps/fps.h"
-#include "hook/hook.h"
-#include "minhook/MinHook.h"
+#include "log/log.h"
 
-// Worker thread: runs the actual patching work OFF the DLL_PROCESS_ATTACH
-// path (which holds the loader lock and must stay minimal).
-DWORD WINAPI WorkerThread(LPVOID)
+// Result of the patch done in DllMain, reported later by the worker thread
+// (logging needs shell32, which must not be called under the loader lock).
+static FpsPatchResult g_patchResult = FpsPatchResult::UnknownBuild;
+
+static DWORD WINAPI WorkerThread(LPVOID)
 {
     logger::Init();
-    logger::Info(L"Kamiwaza 60fps DLL: worker thread started");
 
-    // Small wait to let the loader lock (held during DllMain) release and
-    // the game progress past the earliest init. The self-healing Present
-    // hook maintains the values from here on, so a short delay is safe.
-    Sleep(1000);
+    switch (g_patchResult)
+    {
+    case FpsPatchResult::Applied:
+        logger::Info(L"Kamiwaza 60fps: game FPS globals set to 60 before CRT init");
+        break;
+    case FpsPatchResult::AlreadyApplied:
+        logger::Info(L"Kamiwaza 60fps: game FPS globals were already 60");
+        break;
+    case FpsPatchResult::UnknownBuild:
+        logger::Error(L"Kamiwaza 60fps: unexpected values at the FPS globals (unsupported Kamiwaza.exe build?) - nothing patched");
+        return 0;
+    case FpsPatchResult::WriteFailed:
+        logger::Error(L"Kamiwaza 60fps: failed to write the FPS globals");
+        return 0;
+    }
 
-    // 1. INI: FrameRateLimit=60.
     Fps_SetIni();
-
-    // 2. Apply the 5 floats + je->jmp byte once.
-    Fps_ApplyAll();
-
-    // 3. Initialize MinHook and install the hooks.
-    MH_Initialize();
-    PresentHook(); // self-healing Present hook
-    ItemHook();    // item double-use gate
-
-    logger::Info(L"Kamiwaza 60fps DLL: all patches + hooks applied");
+    Fps_VerifyDerived();
     return 0;
 }
 
-BOOL WINAPI DllMain(
-    HINSTANCE hInstance,
-    DWORD reason,
-    LPVOID reserved)
+BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH)
     {
-        // Keep DllMain minimal: loader lock is held here, so only spawn
-        // the worker thread (no memory writes, no device creation).
         DisableThreadLibraryCalls(hInstance);
-        CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
-    }
 
-    if (reason == DLL_PROCESS_DETACH)
+        // dwmapi.dll is a static import of Kamiwaza.exe, so this runs before
+        // the exe's CRT static initializers. Several of those compute
+        // frame-count globals from the FPS value; patching here makes the
+        // whole game see 60 FPS from the start, exactly like a native build.
+        g_patchResult = Fps_Apply();
+
+        HANDLE h = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
+        if (h) CloseHandle(h);
+    }
+    else if (reason == DLL_PROCESS_DETACH)
     {
-        PresentUnhook();
         logger::Close();
     }
-
     return TRUE;
 }

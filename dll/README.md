@@ -1,154 +1,75 @@
-# Kamiwaza 60 FPS — DLL Hook (em vez de patch de binário)
+# Kamiwaza 60 FPS — DLL
 
-Versão em DLL do patch de 60 FPS para *Kamiwaza: Way of the Thief*
-(UE4.27.1, `Kamiwaza.exe`). Em vez de modificar o `Kamiwaza.exe` no disco
-(como faz o `patch_kamiwaza_60fps.py` do repo `kamiwaza60fps`), esta DLL é
-colocada ao lado do executável e aplica **as mesmas alterações em runtime**,
-na memória do processo — o arquivo do jogo permanece **virgem**.
+Shadow `dwmapi.dll` for *Kamiwaza: Way of the Thief* (UE4.27.1, `Kamiwaza.exe`)
+that switches the game to 60 FPS at load time. The exe on disk is left
+untouched.
 
-## O que a DLL faz
+## Como funciona
 
-Ao ser carregada pelo jogo (como `dwmapi.dll`), ela:
+O port roda a lógica do jogo em *fixed step*: cada tick usa um delta fixo, e o
+código converte segundos ↔ ticks através de três **globais do próprio jogo**
+(na `.data` do exe, nunca escritas pelo jogo):
 
-1. **`GameUserSettings.ini`** — grava `FrameRateLimit=60.000000`
-   (o passo manual que o README do patch de binário exige).
-2. **Framerate cap (5 floats)** — substitui as constantes de timing de 30 FPS
-   pelos equivalentes de 60 FPS:
+| RVA | Original | 60 FPS | Papel |
+|---|---|---|---|
+| `0x475C880` | `30.0f` | `60.0f` | FPS (≈140 usos no código do jogo) |
+| `0x475C884` | `15.0f` | `30.0f` | FPS/2 |
+| `0x475C888` | `1/30`  | `1/60`  | delta por tick (`game+0x240D4`) |
 
-   | RVA | Antes | Depois |
-   |---|---|---|
-   | `0x475C880` | `30.0f` | `60.0f` (target FPS) |
-   | `0x475C884` | `15.0f` | `30.0f` (half-rate) |
-   | `0x475C888` | `1/30` | `1/60` (delta primary) |
-   | `0x47C1E30` | `1/30` | `1/60` (delta secondary) |
-   | `0x47C25D8` | `1/30` | `1/60` (fixed sim delta) |
+Além disso, **10 inicializadores estáticos do CRT** calculam, na partida do
+processo, tabelas de contagem de frames a partir do FPS (`FPS*1.5`, `FPS*3`,
+`FPS*5`, `FPS*10`, `FPS*12`, `FPS/2`…`FPS/10`, …).
 
-3. **Cutscene desync fix (1 byte)** — muda `je` (`0x74`) para `jmp` (`0xEB`)
-   no RVA `0xD9EEDF`, forçando o caminho de variable-delta na avaliação de
-   sequências (corre o áudio na frente da animação em 60 FPS).
-4. **Present hook auto-curativo** — hooka `IDXGISwapChain::Present` e, a cada
-   frame, re-verifica os 5 floats. Se algum foi sobrescrito por algum
-   subsystem do UE4, re-escreve. O estado "60 FPS" vira um *invariant* mantido
-   pelo hook, não um *write once*.
-5. **Item hook** — suprime a 2ª chamada de "remover item" em 1.5 s (corrige o
-   bug de usar item duas vezes por um botão; workaround validado pelo
-   `kamiwazaMod`).
+A DLL escreve os três valores **dentro do `DllMain`**. Como `dwmapi.dll` é import
+estático do exe, isso roda *antes* desses inicializadores — o jogo inteiro vê
+60 FPS desde o início, como se tivesse sido compilado assim.
 
-Os 4 exports DWM que o jogo usa (`DwmFlush`, `DwmIsCompositionEnabled`,
-`DwmSetWindowAttribute`, `DwmGetCompositionTimingInfo`) são **forwarded** para
-o `dwmapi.dll` real do sistema, então os calls DWM do jogo funcionam
-transparentemente.
+Depois, uma thread grava `FrameRateLimit=60` em
+`%LOCALAPPDATA%\Kamiwaza\Saved\Config\WindowsNoEditor\GameUserSettings.ini`
+(o local que o UE4 realmente usa) e confere no log que a tabela derivada
+foi construída com 60 (`FPS*12 = 720`).
 
-## Por que DLL (e não patch de binário)
+## Por que as versões anteriores tinham bugs
 
-| Aspecto | Patch de binário (Python) | Esta DLL |
-|---|---|---|
-| `Kamiwaza.exe` no disco | Modificado (novo arquivo) | **Virgem** (hash == original) |
-| Steam "Verify integrity" | Pode invalidar hash / forçar re-download | Nunca reclama (arquivo intacto) |
-| Rollback | Restaurar exe original | Remover a DLL |
-| Robustez a sobrescrita | Não (write once) | Sim (hook auto-curativo) |
-| Requer launcher/injetor? | Não | Não (shadow DLL carrega sozinha) |
+- **Item usado 2x / cutscenes em 2x**: os valores eram escritos ~1 s depois da
+  partida (thread com `Sleep`), *depois* dos inicializadores estáticos. As
+  tabelas derivadas ficavam com valores de 30 FPS enquanto o jogo rodava 60
+  ticks/s, então tudo que dependia delas disparava com o dobro da velocidade.
+- **`je→jmp` em `0xD9EEDF`** não era um "fix de cutscene": o bit `0x40` de
+  `game+0x2410C` é uma flag de *item equipado*; o patch desligava o efeito
+  desse item. Removido.
+- **Floats em `0x47C1E30` / `0x47C25D8`**: dados internos do engine UE4, sem
+  relação com o timing do jogo. Removidos.
+- **Gate de 1500 ms em `0xE099E0`**: essa função é o `RemoveAtIndex` genérico
+  de uma lista usada por vários containers; bloquear chamadas por tempo
+  quebrava remoções legítimas. Removido, não é mais necessário.
+- **Hook de Present "auto-curativo"**: nada no jogo reescreve esses globais.
+  Removido, junto com MinHook e a criação de device D3D11.
 
 ## Build
 
-Requer **mingw-w64** (cross-compiler para Windows a partir do Linux) ou
-MSVC/MinGW nativo no Windows.
-
 ```bash
-# Neste Linux (mingw-w64 já instalado via pacman)
-cd dll
-make
-# Produz build/dwmapi.dll
-```
-
-No Windows (MSVC):
-```bat
-cl /LD /O2 src\dllmain.cpp src\dummy\dummy.cpp src\memory\memory.cpp ^
-   src\hook\hook.cpp src\fps\fps.cpp src\log\log.cpp ^
-   /Fe:build\dwmapi.dll dwmapi.def ^
-   src\minhook\minhook.a -ld3d11 -ldxgi
+cd dll && make        # mingw-w64 -> build/dwmapi.dll
 ```
 
 ## Instalação
 
-1. Copie `build/dwmapi.dll` para:
-   ```
-   steamapps/common/Kamiwaza Way of the Thief/Kamiwaza/Binaries/Win64/
-   ```
-   (ao lado do `Kamiwaza.exe`).
+1. Copie `build/dwmapi.dll` para `.../Kamiwaza/Binaries/Win64/` (ao lado do exe).
+2. Wine/Proton: launch options `WINEDLLOVERRIDES="dwmapi=n,b" %command%`.
 
-2. **Não** edite nenhum arquivo. A DLL cuida do `GameUserSettings.ini` sozinha.
-
-3. No **Wine/Proton** (Linux), adicione ao launch options:
-   ```
-   WINEDLLOVERRIDES="dwmapi=n,b"
-   ```
-
-## Teste (critérios)
-
-1. **FPS**: `stat unit` (console do jogo, `~`) deve mostrar ~60, não 30.
-   Alternativa: PresentMon / RivaTuner Statistics Server.
-2. **Tempo in-game**: o relógio avança ~10 s em 10 s reais (não 5, não 20).
-3. **Cutscenes**: cenas que antes dessincronizaram — boca/corpo alinhados com a voz.
-4. **Item**: usar item → exatamente 1 consumo por botão.
-5. **Save/load**: salvar, sair, recarregar → ainda 60 FPS.
-6. **Integridade**: `SHA-256` do `Kamiwaza.exe` no disco == SHA-256 original
-   (prova de que nada foi modificado em arquivo).
+A DLL só altera algo se encontrar os valores originais (30 / 15 / 1/30);
+em outro build do exe ela registra o erro e não toca em nada.
 
 ## Log
 
-A DLL grava log em:
-```
-%LocalAppData%\KamiwazaMod\dll.log
-```
-(no Windows) ou
-```
-~/.local/share/...  (via Wine, mapeado para o prefixo)
-```
+`%LOCALAPPDATA%\KamiwazaMod\dll.log`. Execução correta:
 
-Linhas relevantes:
-- `Fps_ApplyAll: applied 5 floats + je->jmp byte` → patch inicial OK.
-- `PresentHook: self-healing Present hook active` → hook auto-curativo ativo.
-- `ItemHook: item double-use gate active` → gate de item ativo.
-- `Fps_Heal: re-applied N overwritten value(s)` → algo sobrescreveu e o hook corrigiu.
+```
+Kamiwaza 60fps: game FPS globals set to 60 before CRT init
+Fps_SetIni: FrameRateLimit=60 -> ...\Kamiwaza\Saved\Config\WindowsNoEditor\GameUserSettings.ini
+Fps_VerifyDerived: frame-count tables built at 60 FPS (FPS*12 = 720)
+```
 
 ## Rollback
 
-1. Remova a `dwmapi.dll` da pasta do jogo.
-2. (Opcional) Restaure `FrameRateLimit` no `GameUserSettings.ini` para `30.000000`.
-3. O `Kamiwaza.exe` nunca foi modificado, então não há nada a restaurar nele.
-
-## Estrutura
-
-```
-dll/
-├── dwmapi.def              # exports/forwarders (38 funções dwmapi)
-├── Makefile                # mingw cross-compile
-├── README.md               # este arquivo
-└── src/
-    ├── dllmain.cpp         # DllMain (mínimo) + WorkerThread
-    ├── dummy/
-    │   ├── dummy.cpp      # descobre endereço Present via vtable D3D11
-    │   └── dummy.h
-    ├── fps/
-    │   ├── fps.cpp        # Fps_ApplyAll / Fps_Heal / Fps_SetIni
-    │   └── fps.h
-    ├── hook/
-    │   ├── hook.cpp       # Present hook (auto-curativo) + Item hook
-    │   └── hook.h
-    ├── log/
-    │   ├── log.cpp        # logger thread-safe (arquivo + OutputDebugString)
-    │   └── log.h
-    ├── memory/
-    │   ├── memory.cpp     # WriteFloat/WriteByte/ReadFloat/ReadByte
-    │   └── memory.h       # RVAs + valores esperados
-    └── minhook/
-        ├── MinHook.h      # API pública (copiada do kamiwazaMod)
-        └── minhook.a      # lib estática COFF x86-64 (copiada do kamiwazaMod)
-```
-
-## Origem / créditos
-
-- RVAs e análise: `giovanni-marchisio/kamiwaza60fps` (Ghidra 11.3.2 + Capstone).
-- Estrutura DLL + MinHook + hooks: `giovanni-marchisio/kamiwazaMod` (base provada).
-- Este projeto: versão limpa e auto-curativa, construída a partir dos dois.
+Remova `dwmapi.dll`. Opcionalmente volte `FrameRateLimit` para `30.000000`.

@@ -3,6 +3,23 @@
 Investigação sobre constantes de framerate, velocidade de animação e timing no
 `Kamiwaza.exe` (UE4.27.1, PE x64, 81,519,616 bytes).
 
+> **Correções (análise posterior — ver `dll/README.md`):**
+> - **§4 está errado:** os valores de 60 FPS "em memória" vinham de um
+>   `dwmapi.dll` (kamiwazaMod) já presente na pasta do jogo. O exe sozinho
+>   roda com 30 / 15 / 1/30.
+> - **§5:** o bit `0x40` de `game+0x2410C` é uma flag de *item equipado*
+>   (montada em `FUN_140d651d0` a partir dos itens equipados), não
+>   fixed/variable delta. O `je→jmp` desligava o efeito desse item.
+> - **§1, #4 e #5** (`0x47C1E30`, `0x47C25D8`) são dados do engine UE4, sem
+>   relação com o timing do jogo.
+> - **§6:** o UE4 lê o `GameUserSettings.ini` em
+>   `%LOCALAPPDATA%\Kamiwaza\Saved\Config\WindowsNoEditor\`, não em
+>   `<jogo>/Saved/`.
+> - **§9b:** `0xE099E0` é um `RemoveAtIndex` genérico de lista. A causa raiz
+>   da velocidade 2× (cutscenes, item) são 10 inicializadores estáticos do
+>   CRT que derivam tabelas de frames do global de FPS antes do patch
+>   tardio. A DLL agora escreve os globais no `DllMain`.
+
 ---
 
 ## 1. Os 6 pontos de patch (conhecidos)

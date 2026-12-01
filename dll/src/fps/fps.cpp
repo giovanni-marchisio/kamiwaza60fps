@@ -3,128 +3,77 @@
 #include <windows.h>
 #include <shlobj.h>
 #include <cstdio>
+#include <string>
 
 #include "../memory/memory.h"
 #include "../log/log.h"
 
 using namespace fps_rvas;
 
-// Get the game's root directory (the directory containing Binaries/, Content/, Saved/).
-// The exe is at <game_root>/Binaries/Win64/Kamiwaza.exe, so the game root is
-// two levels up from the exe's directory.
-static bool GetGameRoot(wchar_t* out, size_t outLen)
+FpsPatchResult Fps_Apply()
 {
-    wchar_t exePath[MAX_PATH];
-    if (GetModuleFileNameW(nullptr, exePath, MAX_PATH) == 0)
-        return false;
+    const float fps   = ReadFloat(TARGET_FPS);
+    const float half  = ReadFloat(HALF_RATE);
+    const float delta = ReadFloat(FRAME_DELTA);
 
-    // Remove the exe filename -> exe directory (<game_root>/Binaries/Win64)
-    wchar_t* lastSlash = wcsrchr(exePath, L'\\');
-    if (!lastSlash) return false;
-    *lastSlash = L'\0';
+    if (fps == fps_vals::TARGET_FPS && half == fps_vals::HALF_RATE && delta == fps_vals::FRAME_DELTA)
+        return FpsPatchResult::AlreadyApplied;
 
-    // Go up one level -> <game_root>/Binaries
-    lastSlash = wcsrchr(exePath, L'\\');
-    if (!lastSlash) return false;
-    *lastSlash = L'\0';
+    if (fps != fps_vals::STOCK_FPS || half != fps_vals::STOCK_HALF || delta != fps_vals::STOCK_DELTA)
+        return FpsPatchResult::UnknownBuild;
 
-    // Go up one more level -> <game_root>
-    lastSlash = wcsrchr(exePath, L'\\');
-    if (lastSlash) *lastSlash = L'\0';
+    const bool ok =
+        WriteFloat(TARGET_FPS,  fps_vals::TARGET_FPS) &&
+        WriteFloat(HALF_RATE,   fps_vals::HALF_RATE) &&
+        WriteFloat(FRAME_DELTA, fps_vals::FRAME_DELTA);
 
-    swprintf_s(out, outLen, L"%s", exePath);
-    return true;
+    return ok ? FpsPatchResult::Applied : FpsPatchResult::WriteFailed;
 }
 
+// UE4 shipping builds keep their config under
+// %LOCALAPPDATA%\<Project>\Saved\Config\WindowsNoEditor\ (this is where the
+// game creates Engine.ini and Logs\), not next to the executable.
 void Fps_SetIni()
 {
-    wchar_t gameRoot[MAX_PATH];
-    if (!GetGameRoot(gameRoot, MAX_PATH))
+    wchar_t localAppData[MAX_PATH];
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, localAppData)))
     {
-        logger::Warn(L"Fps_SetIni: GetGameRoot failed");
+        logger::Warn(L"Fps_SetIni: could not resolve %LOCALAPPDATA%");
         return;
     }
 
-    // Create the directory tree: <game_root>/Saved/Config/WindowsNoEditor
-    wchar_t saved[MAX_PATH];
-    swprintf_s(saved, MAX_PATH, L"%s\\Saved", gameRoot);
-    CreateDirectoryW(saved, nullptr);
+    std::wstring dir = localAppData;
+    dir += L"\\Kamiwaza\\Saved\\Config\\WindowsNoEditor";
+    const int mk = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    if (mk != ERROR_SUCCESS && mk != ERROR_ALREADY_EXISTS && mk != ERROR_FILE_EXISTS)
+        logger::Warn(L"Fps_SetIni: could not create " + dir); // still try the write
 
-    wchar_t config[MAX_PATH];
-    swprintf_s(config, MAX_PATH, L"%s\\Saved\\Config", gameRoot);
-    CreateDirectoryW(config, nullptr);
+    const std::wstring ini = dir + L"\\GameUserSettings.ini";
+    if (WritePrivateProfileStringW(L"/Script/Engine.GameUserSettings", L"FrameRateLimit",
+                                   L"60.000000", ini.c_str()))
+        logger::Info(L"Fps_SetIni: FrameRateLimit=60 -> " + ini);
+    else
+        logger::Warn(L"Fps_SetIni: WritePrivateProfileStringW failed for " + ini);
+}
 
-    wchar_t noEditor[MAX_PATH];
-    swprintf_s(noEditor, MAX_PATH, L"%s\\Saved\\Config\\WindowsNoEditor", gameRoot);
-    CreateDirectoryW(noEditor, nullptr);
+void Fps_VerifyDerived()
+{
+    // The derived globals are zero until the exe's CRT init runs, which
+    // happens right after all import DLLs are initialized.
+    int32_t v = 0;
+    for (int i = 0; i < 200 && (v = ReadInt(DERIVED_FPS_X12)) == 0; ++i)
+        Sleep(50);
 
-    // The standard UE4 location: <game_root>/Saved/Config/WindowsNoEditor/GameUserSettings.ini
-    wchar_t iniPath[MAX_PATH];
-    swprintf_s(iniPath, MAX_PATH, L"%s\\Saved\\Config\\WindowsNoEditor\\GameUserSettings.ini", gameRoot);
-
-    if (WritePrivateProfileStringW(
-            L"/Script/Engine.GameUserSettings",
-            L"FrameRateLimit",
-            L"60.000000",
-            iniPath) == 0)
+    const int32_t expected = static_cast<int32_t>(fps_vals::TARGET_FPS) * 12;
+    wchar_t buf[160];
+    if (v == expected)
     {
-        logger::Warn(L"Fps_SetIni: WritePrivateProfileStringW failed");
+        swprintf_s(buf, L"Fps_VerifyDerived: frame-count tables built at 60 FPS (FPS*12 = %d)", v);
+        logger::Info(buf);
     }
     else
     {
-        logger::Info(L"Fps_SetIni: GameUserSettings.ini FrameRateLimit=60");
+        swprintf_s(buf, L"Fps_VerifyDerived: frame-count tables NOT built at 60 FPS (FPS*12 = %d, expected %d)", v, expected);
+        logger::Error(buf);
     }
-}
-
-void Fps_ApplyAll()
-{
-    const float delta = 1.0f / 60.0f;
-
-    // Framerate cap: 5 floats.
-    WriteFloat(TARGET_FPS,      60.0f);
-    WriteFloat(HALF_RATE,       30.0f);
-    WriteFloat(DELTA_PRIMARY,   delta);
-    WriteFloat(DELTA_SECONDARY, delta);
-    WriteFloat(FIXED_SIM_DELTA, delta);
-
-    // Cutscene desync fix: je (0x74) -> jmp (0xEB).
-    WriteByte(JE_OPCODE, 0xEB);
-
-    logger::Info(L"Fps_ApplyAll: applied 5 floats + je->jmp byte");
-}
-
-int Fps_Heal()
-{
-    int healed = 0;
-    const float delta = 1.0f / 60.0f;
-
-    if (ReadFloat(TARGET_FPS) != 60.0f)
-    {
-        WriteFloat(TARGET_FPS, 60.0f); healed++;
-    }
-    if (ReadFloat(HALF_RATE) != 30.0f)
-    {
-        WriteFloat(HALF_RATE, 30.0f); healed++;
-    }
-    if (ReadFloat(DELTA_PRIMARY) != delta)
-    {
-        WriteFloat(DELTA_PRIMARY, delta); healed++;
-    }
-    if (ReadFloat(DELTA_SECONDARY) != delta)
-    {
-        WriteFloat(DELTA_SECONDARY, delta); healed++;
-    }
-    if (ReadFloat(FIXED_SIM_DELTA) != delta)
-    {
-        WriteFloat(FIXED_SIM_DELTA, delta); healed++;
-    }
-
-    if (healed > 0)
-    {
-        wchar_t buf[64];
-        swprintf_s(buf, L"Fps_Heal: re-applied %d overwritten value(s)", healed);
-        logger::Warn(buf);
-    }
-
-    return healed;
 }
